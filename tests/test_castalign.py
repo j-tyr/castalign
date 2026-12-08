@@ -682,6 +682,64 @@ class TestGraph(unittest.TestCase):
         self.assertEqual(sorted(g.nodes), sorted(nodes))
         np.testing.assert_array_equal(g.get_image("A"), self._create_sample_image(50))
 
+    def test_06c_save_never_overwrites(self):
+        """Saving refuses to replace an existing file that isn't the graph's own."""
+        existing = os.path.join(self.test_dir, "existing.db")
+        other = Graph("Other")
+        other.add_node("X")
+        other.save(existing)
+        g = Graph("New")
+        g.add_node("A")
+        with self.assertRaises(FileExistsError) as raised:
+            g.save(os.path.join(self.test_dir, "existing"))  # ".db" is appended before checking
+        self.assertEqual(raised.exception.filename, existing)
+        # A legacy .npz is saved to a .db beside it by default, which mustn't exist yet
+        npz_path = os.path.join(self.test_dir, "existing.npz")
+        np.savez_compressed(npz_path, name="Old", nodes=["A"], edges=repr({"A": {}}))
+        with self.assertRaises(FileExistsError):
+            Graph.load(npz_path).save()
+        self.assertEqual(Graph.load(existing).nodes, ["X"])
+
+    def test_06d_save_overwrite(self):
+        """overwrite=True replaces an existing file completely; the graph's own file needs no overwrite."""
+        existing = os.path.join(self.test_dir, "existing.db")
+        other = Graph("Other")
+        other.add_node("X", image=self._create_sample_image(4))
+        other.save(existing)
+        g = Graph("Mine")
+        g.add_node("A", image=self._create_sample_image(10))
+        g.save(self.db_path)
+        g = Graph.load(self.db_path)  # Image not loaded
+        g.save(existing, overwrite=True)
+        r = Graph.load(existing)
+        self.assertEqual((r.name, r.nodes), ("Mine", ["A"]))  # Nothing left of "Other"
+        np.testing.assert_array_equal(r.get_image("A"), self._create_sample_image(10))
+        g.add_node("B")
+        g.save(existing)  # Now the graph's own file, given by name
+        self.assertEqual(Graph.load(existing).nodes, ["A", "B"])
+
+    def test_06e_save_as_keeps_images(self):
+        """Saving elsewhere keeps images not loaded, and the graph then reads them from the new file."""
+        g = Graph("G")
+        g.add_node("A", image=self._create_sample_image(10))
+        g.save(self.db_path)
+        g = Graph.load(self.db_path)
+        g.save(os.path.join(self.test_dir, "copy"))  # Saved as copy.db
+        os.remove(self.db_path)
+        np.testing.assert_array_equal(g.get_image("A"), self._create_sample_image(10))
+
+    def test_06f_save_fails_if_graphs_file_has_gone(self):
+        """Saving fails, writing nothing, if the graph's file has gone (images not loaded would be lost)."""
+        g = Graph("G")
+        g.add_node("A", image=self._create_sample_image(10))
+        g.save(self.db_path)
+        g = Graph.load(self.db_path)
+        os.remove(self.db_path)
+        copy = os.path.join(self.test_dir, "copy.db")
+        with self.assertRaises(FileNotFoundError):
+            g.save(copy)
+        self.assertFalse(os.path.exists(copy))
+
     def test_06b_constant_plane_jpeg_compression(self):
         img = np.stack(
             [
