@@ -740,6 +740,26 @@ class TestGraph(unittest.TestCase):
             g.save(copy)
         self.assertFalse(os.path.exists(copy))
 
+    def test_06g_has_unsaved_changes(self):
+        """has_unsaved_changes compares with what was last loaded or saved."""
+        g = Graph("Changes")
+        self.assertTrue(g.has_unsaved_changes)  # Never saved
+        g.add_node("A", image=self._create_sample_image(10))
+        g.add_node("B")
+        g.add_node("C")
+        g.save(self.db_path)
+        self.assertFalse(g.has_unsaved_changes)
+        g = Graph.load(self.db_path)
+        self.assertFalse(g.has_unsaved_changes)
+        g.add_edge("A", "B", TranslateParametric(x=1))
+        self.assertTrue(g.has_unsaved_changes)
+        g.remove_edge("A", "B")
+        self.assertFalse(g.has_unsaved_changes)  # Back to the saved state
+        g.replace_node_image("B", self._create_sample_image(5))  # An image not yet written
+        self.assertTrue(g.has_unsaved_changes)
+        g.save()
+        self.assertFalse(g.has_unsaved_changes)
+
     def test_06b_constant_plane_jpeg_compression(self):
         img = np.stack(
             [

@@ -44,11 +44,17 @@ class Graph:
         #      or {node_name: (ref_node_name, [])} for a reference
         self.compressed_node_images = {}
 
-        # The graph's file: the one it was loaded from or last saved to, or None.  Images
-        # not loaded yet are read from it, and save writes to it by default.
+        # filename records the graph's file: the one it was loaded from or last saved to,
+        # or None.  Images not loaded yet are read from it, and save writes to it by default.
         self.filename = None
+
         self.metadata = None
         self.node_metadata = {}
+
+        # _saved stores what the graph's .db file holds (minus the image data) as of the last
+        # load or save, or None if there is no such file yet. This is used to determine whether
+        # the graph has unsaved changes (see _saved_state and has_unsaved_changes).
+        self._saved = None
 
     def __eq__(self, other):
         """Compare graph structure and image-node membership.
@@ -76,6 +82,39 @@ class Graph:
             and self.edges == other.edges
             and set(self.node_images.keys()) == set(other.node_images.keys())
         )
+
+    @property
+    def has_unsaved_changes(self):
+        """Whether the graph has changed since it was loaded or last saved.
+
+        Returns
+        -------
+        bool
+            ``True`` if saving would change the graph's file.  Always ``True``
+            for a graph that has never been saved, including one loaded from a
+            legacy ``.npz`` file.
+        """
+        # Images added or replaced but not yet written are in compressed_node_images
+        # and don't appear in the _saved_state snapshot, so we need to check for their
+        # existence here.
+        return self._saved is None or self._saved_state() != self._saved or len(self.compressed_node_images) > 0
+
+    def _properties(self):
+        """Return the graph properties that save writes, as text."""
+        return {
+            "name": self.name,
+            "file_format_version": str(CURRENT_FILE_FORMAT_VERSION),
+            "edges": repr(self.edges),
+            "metadata": repr(self.metadata),
+            "node_metadata": repr(self.node_metadata),
+        }
+
+    def _saved_state(self):
+        """Return what save writes, apart from image data, for has_unsaved_changes to compare."""
+        # Every value in the dict returned by _properties is a string, so this is a static copy of the
+        # data and not a dynamic view. Using set drops the order of nodes and node_images (which save
+        # does not store) and keeps only the node)images keys, not the actual image data (as in __eq__).)
+        return self._properties(), set(self.nodes), set(self.node_images)
 
     def __getitem__(self, item):
         """Get an image or transform using indexing syntax.
@@ -303,13 +342,7 @@ class Graph:
 
         cur.execute("BEGIN")
         try:
-            properties = {
-                "name": self.name,
-                "file_format_version": str(CURRENT_FILE_FORMAT_VERSION),
-                "edges": repr(self.edges),
-                "metadata": repr(self.metadata),
-                "node_metadata": repr(self.node_metadata),
-            }
+            properties = self._properties()
             cur.executemany("INSERT OR REPLACE INTO graph_properties VALUES (?, ?)", properties.items())
 
             cur.execute("SELECT name FROM nodes")
@@ -351,6 +384,7 @@ class Graph:
             # at its old (complete) file.
             self.compressed_node_images.clear()
             self.filename = filename
+            self._saved = self._saved_state()
 
         except Exception:
             con.rollback()
@@ -433,6 +467,7 @@ class Graph:
                     g.node_images[node_name] = f"ref:{ref_node}"
                 else:
                     g.node_images[node_name] = None
+            g._saved = g._saved_state()
         finally:
             con.close()
         return g
