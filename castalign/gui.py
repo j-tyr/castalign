@@ -876,11 +876,14 @@ q: quit
                 print("Edge already exists, overwriting")
                 graph.add_edge(nodes_movable[0], nodes_fixed[0], t, update=True)
             if resp == "S":
+                filename = None
                 if graph.filename is None:
                     print("Graph has no specified filename, please enter one...")
                     filename = input("Filename (eg my_graph): ")
-                    graph.filename = filename
-                graph.save()
+                try:
+                    graph.save(filename)
+                except FileExistsError as e:
+                    print(f"Not saved to disk: '{e.filename}' already exists")
         elif resp == "q":
             break
         else:
@@ -1251,13 +1254,18 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
         except AssertionError:
             graph.add_edge(nodes_movable[0], nodes_fixed[0], t, update=True)
         if write_to_disk:
+            filename = None
             if graph.filename is None:
                 filename, ok = QtWidgets.QInputDialog.getText(dlg, "Save graph", "Filename (eg my_graph):")
                 if not ok or len(filename.strip()) == 0:
                     _set_status("Save to disk cancelled", level="warning")
                     return
-                graph.filename = filename.strip()
-            graph.save()
+                filename = filename.strip()
+            try:
+                graph.save(filename)
+            except FileExistsError as e:
+                _set_status(f"Saved to graph, not to disk: '{e.filename}' already exists", level="warning")
+                return
             _set_status(f"Saved to graph and disk: {graph.filename}", level="info")
         else:
             _set_status("Saved to graph (not written to disk)", level="info")

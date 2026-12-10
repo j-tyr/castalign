@@ -1,3 +1,4 @@
+import errno
 import os
 import shutil
 import sqlite3
@@ -43,9 +44,17 @@ class Graph:
         #      or {node_name: (ref_node_name, [])} for a reference
         self.compressed_node_images = {}
 
+        # filename records the graph's file: the one it was loaded from or last saved to,
+        # or None.  Images not loaded yet are read from it, and save writes to it by default.
         self.filename = None
+
         self.metadata = None
         self.node_metadata = {}
+
+        # _saved stores what the graph's .db file holds (minus the image data) as of the last
+        # load or save, or None if there is no such file yet. This is used to determine whether
+        # the graph has unsaved changes (see _saved_state and has_unsaved_changes).
+        self._saved = None
 
     def __eq__(self, other):
         """Compare graph structure and image-node membership.
@@ -73,6 +82,39 @@ class Graph:
             and self.edges == other.edges
             and set(self.node_images.keys()) == set(other.node_images.keys())
         )
+
+    @property
+    def has_unsaved_changes(self):
+        """Whether the graph has changed since it was loaded or last saved.
+
+        Returns
+        -------
+        bool
+            ``True`` if saving would change the graph's file.  Always ``True``
+            for a graph that has never been saved, including one loaded from a
+            legacy ``.npz`` file.
+        """
+        # Images added or replaced but not yet written are in compressed_node_images
+        # and don't appear in the _saved_state snapshot, so we need to check for their
+        # existence here.
+        return self._saved is None or self._saved_state() != self._saved or len(self.compressed_node_images) > 0
+
+    def _properties(self):
+        """Return the graph properties that save writes, as text."""
+        return {
+            "name": self.name,
+            "file_format_version": str(CURRENT_FILE_FORMAT_VERSION),
+            "edges": repr(self.edges),
+            "metadata": repr(self.metadata),
+            "node_metadata": repr(self.node_metadata),
+        }
+
+    def _saved_state(self):
+        """Return what save writes, apart from image data, for has_unsaved_changes to compare."""
+        # Every value in the dict returned by _properties is a string, so this is a static copy of the
+        # data and not a dynamic view. Using set drops the order of nodes and node_images (which save
+        # does not store) and keeps only the node)images keys, not the actual image data (as in __eq__).)
+        return self._properties(), set(self.nodes), set(self.node_images)
 
     def __getitem__(self, item):
         """Get an image or transform using indexing syntax.
@@ -188,27 +230,61 @@ class Graph:
             return item[0] in self.edges.keys() and item[1] in self.edges[item[0]].keys()
         raise ValueError(f"A graph cannot contain the item '{item}'")
 
-    def save(self, filename=None):
+    def save(self, filename=None, overwrite=False):
         """Save the graph.
 
         Parameters
         ----------
         filename : str or path-like or None, optional
-            Output path. If omitted, uses ``self.filename``.
+            File to save to.  If omitted, uses ``self.filename`` (the file the
+            graph was loaded from or last saved to).
+        overwrite : bool, optional
+            If ``True``, replace ``filename`` if it already exists.
+            Not needed when saving to the graph's own ``self.filename``.
 
         Returns
         -------
         None
 
+        Raises
+        ------
+        FileExistsError
+            If ``filename`` already exists, isn't the graph's ``self.filename``,
+            and ``overwrite`` is ``False``.
+        FileNotFoundError
+            If the graph's ``self.filename`` has been moved or deleted since it was
+            loaded or saved: images not loaded from it can't be saved.
+        ValueError
+            If no filename is given and the graph has no ``self.filename``,
+            or if ``filename`` ends in ``.npz`` (no longer supported).
+
         Notes
         -----
         If no extension is provided, ``.db`` is appended.
         """
-        assert filename is None or not os.path.isfile(filename), "Save path already exists"
-        if filename and self.filename and os.path.isfile(self.filename):
-            shutil.copy(self.filename, filename)
+        # Check status of the graph's own file (self.filename). We need to know:
+        # - is this a legacy .npz file, and
+        # - (if not) does the file still exist?
+        #
+        # Images are read lazily from .db files, so if the graph was loaded from a .db
+        # file that has since been deleted / moved we may not have all the image data
+        # and can't save the graph.
+        #
+        # Note that *no* .db file is ok (e.g., a new graph or one that was loaded from a
+        # legacy .npz file that has yet to be saved).
+
+        legacy = bool(self.filename) and self.filename.endswith(".npz")
+        db_file = self.filename if self.filename and not legacy else None
+        if db_file and not os.path.isfile(db_file):
+            raise FileNotFoundError(
+                errno.ENOENT, "The graph's file has gone; images not loaded from it can't be saved", db_file
+            )
+
+        # Identify the target file. By default this is self.filename, or for a legacy
+        # .npz file we use a new .db file beside it.
+
         if not filename:
-            filename = self.filename
+            filename = os.path.splitext(self.filename)[0] + ".db" if legacy else self.filename
         if not filename:
             raise ValueError("Filename must be provided to save.")
         filename = str(filename)
@@ -217,7 +293,26 @@ class Graph:
         if "." not in filename:
             filename = filename + ".db"
 
-        self.filename = filename
+        # If the target file and the graph's own .db file don't coincide (i.e., we're
+        # not saving in-place), check that we're OK to overwrite anything that might
+        # currently be at the target file. If we have a .db file, start by copying this
+        # to the target so that existing image data (not necessarily in memory) is
+        # preserved.
+        #
+        # Note that we use `samefile` rather than comparing names so that different
+        # paths to the same file (e.g., relative vs absolute) are treated as one.
+        # `samefile` will raise an exception if the file doesn't exist, so we check for
+        # existence first. `db_file` either exists or is `None` already.
+
+        if not (db_file and os.path.exists(filename) and os.path.samefile(filename, db_file)):
+            if os.path.exists(filename):
+                if not overwrite:
+                    raise FileExistsError(errno.EEXIST, "File exists; pass overwrite=True to replace it", filename)
+                os.remove(filename)
+            if db_file:
+                shutil.copy(db_file, filename)
+
+        # Write the graph to the target file.
 
         con = sqlite3.connect(filename)
         cur = con.cursor()
@@ -247,13 +342,7 @@ class Graph:
 
         cur.execute("BEGIN")
         try:
-            properties = {
-                "name": self.name,
-                "file_format_version": str(CURRENT_FILE_FORMAT_VERSION),
-                "edges": repr(self.edges),
-                "metadata": repr(self.metadata),
-                "node_metadata": repr(self.node_metadata),
-            }
+            properties = self._properties()
             cur.executemany("INSERT OR REPLACE INTO graph_properties VALUES (?, ?)", properties.items())
 
             cur.execute("SELECT name FROM nodes")
@@ -291,7 +380,11 @@ class Graph:
                     )
 
             con.commit()
+            # Only update self.filename now, so a failed save leaves the graph pointing
+            # at its old (complete) file.
             self.compressed_node_images.clear()
+            self.filename = filename
+            self._saved = self._saved_state()
 
         except Exception:
             con.rollback()
@@ -374,6 +467,7 @@ class Graph:
                     g.node_images[node_name] = f"ref:{ref_node}"
                 else:
                     g.node_images[node_name] = None
+            g._saved = g._saved_state()
         finally:
             con.close()
         return g
@@ -436,7 +530,7 @@ class Graph:
                 g.compressed_node_images[n] = (data, [i.item() for i in info])  # Avoid numpy printing datatypes
                 g.node_images[n] = None
 
-        g.filename = os.path.splitext(filename)[0] + ".db"
+        g.filename = filename
         return g
 
     def add_node(self, name, image=None, compression="normal", metadata=None):
