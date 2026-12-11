@@ -26,8 +26,8 @@ result back to full resolution:
 
 ```python
 s = ca.RescaleParametric(z=0.5, y=0.5, x=0.5)
-g.add_node("movable_ds", image="movable_full")
-g.add_node("base_ds", image="base_full")
+g.add_node("movable_ds", image=s.transform_image(g.get_image("movable_full")))
+g.add_node("base_ds", image=s.transform_image(g.get_image("base_full")))
 g.add_edge("movable_full", "movable_ds", s)
 g.add_edge("base_full", "base_ds", s)
 t_ds = ca.gui.align_interactive("movable_ds", "base_ds", graph=g)
