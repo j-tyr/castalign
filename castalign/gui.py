@@ -875,6 +875,8 @@ q: quit
             except AssertionError:
                 print("Edge already exists, overwriting")
                 graph.add_edge(nodes_movable[0], nodes_fixed[0], t, update=True)
+            except ValueError as e:
+                print(f"Not added to the graph: {e}")
             if resp == "S":
                 filename = None
                 if graph.filename is None:
@@ -1253,6 +1255,9 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
             graph.add_edge(nodes_movable[0], nodes_fixed[0], t)
         except AssertionError:
             graph.add_edge(nodes_movable[0], nodes_fixed[0], t, update=True)
+        except ValueError as e:
+            _set_status(f"Not saved to graph: {e}", level="warning")
+            return
         if write_to_disk:
             filename = None
             if graph.filename is None:

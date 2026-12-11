@@ -578,6 +578,19 @@ class TestGraph(unittest.TestCase):
         self.assertNotIn("B", g.edges["A"])
         self.assertNotIn("A", g.edges["B"])
 
+    def test_03b_add_edge_refuses_cycles(self):
+        """An edge between nodes that are already connected is refused."""
+        g = Graph("Cycles")
+        for node in ["A", "B", "C", "D"]:
+            g.add_node(node)
+        g.add_edge("A", "B", TranslateParametric(x=1))
+        g.add_edge("B", "C", TranslateParametric(x=2))
+        with self.assertRaises(ValueError):
+            g.add_edge("A", "C", TranslateParametric(x=3))
+        self.assertNotIn("C", g.edges["A"])
+        g.add_edge("A", "B", TranslateParametric(x=5), update=True)  # Replacing an edge is fine
+        g.add_edge("C", "D", TranslateParametric(x=1))  # So is joining separate groups
+
     def test_04_save_and_load_sqlite(self):
         """Test saving to and loading from a SQLite database."""
         g_orig = Graph("DBSaveLoadTest")
@@ -656,6 +669,28 @@ class TestGraph(unittest.TestCase):
         con.close()
         self.assertEqual(sorted(rows), [("full", None), ("half", None), ("quarter", None)])
         np.testing.assert_allclose(Graph.load(self.db_path).get_image("half"), half.transform_image(img), atol=0.05)
+
+    def test_04c_load_file_with_cycles(self):
+        """Older files with cycles load as they are, with a warning."""
+        g = Graph("Cycles")
+        for node in ["A", "B", "C"]:
+            g.add_node(node)
+        g.add_edge("A", "B", TranslateParametric(x=1))
+        g.add_edge("B", "C", TranslateParametric(x=2))
+        g.save(self.db_path)
+        # Make it an older file with a cycle, by adding an A-C edge in the file itself
+        g.edges["A"]["C"] = TranslateParametric(x=3)
+        g.edges["C"]["A"] = TranslateParametric(x=3).invert()
+        con = sqlite3.connect(self.db_path)
+        con.execute("UPDATE graph_properties SET value = ? WHERE key = 'edges'", (repr(g.edges),))
+        con.commit()
+        con.close()
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            g = Graph.load(self.db_path)
+        self.assertIn("This graph has cycles", output.getvalue())
+        self.assertIn("Removing 1 edge(s) would leave none.", output.getvalue())
+        self.assertIn("C", g.edges["A"])
 
     def test_05_selective_image_saving(self):
         """Test that only modified images are saved."""

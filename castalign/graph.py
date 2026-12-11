@@ -14,6 +14,7 @@ from .compat import (
     apply_legacy_class_remappings,
     convert_reference_nodes,
     get_legacy_eval_namespace,
+    warn_about_cycles,
 )
 
 
@@ -468,6 +469,7 @@ class Graph:
         finally:
             con.close()
         convert_reference_nodes(g, references)  # Does nothing if there are none
+        warn_about_cycles(g)
         return g
 
     @classmethod
@@ -520,6 +522,7 @@ class Graph:
 
         g.filename = filename
         convert_reference_nodes(g, references)  # Does nothing if there are no reference nodes
+        warn_about_cycles(g)
         return g
 
     def add_node(self, name, image=None, compression="normal", metadata=None):
@@ -634,11 +637,27 @@ class Graph:
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            If ``frm`` and ``to`` are already connected through other nodes.
+            Each pair of nodes can be connected by only one route, so that
+            there is only one transform between them.
         """
         assert frm in self.nodes, f"Node '{frm}' doesn't exist"
         assert to in self.nodes, f"Node '{to}' doesn't exist"
         if update is False:
             assert to not in self.edges[frm].keys(), "Edge already exists"
+            try:
+                route = [frm, *self.get_chain(frm, to)]
+            except RuntimeError:  # Not connected yet
+                pass
+            else:
+                raise ValueError(
+                    f"'{frm}' and '{to}' are already connected ({' -> '.join(route)}), so this edge "
+                    "would make a cycle. Remove an edge on the route first."
+                )
         else:
             assert to in self.edges[frm].keys(), "Edge doesn't exist"
         self.edges[frm][to] = transform
@@ -646,9 +665,6 @@ class Graph:
         # graphs with non-invertible transforms.
         inv = transform.invert()
         self.edges[to][frm] = inv
-        cycle = self._is_acyclic()
-        if cycle is not True:
-            print("Warning: graph contains a cycle: " + " -> ".join(cycle))
 
     def remove_edge(self, frm, to):
         """Remove an edge and its reverse edge if present.
