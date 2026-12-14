@@ -1,9 +1,12 @@
+import os
+import shutil
+import tempfile
 import unittest
 
 import numpy as np
 
 from castalign import Graph, TranslateParametric
-from castalign.graph_model import EdgeHistory, PairStatus, pair_info
+from castalign.graph_model import EdgeHistory, GraphSession, PairStatus, pair_info
 
 
 def _graph(edges, images=(), nodes=()):
@@ -83,3 +86,49 @@ class TestEdgeHistory(unittest.TestCase):
         with self.assertRaises(ValueError):
             with self.history.recording("a", "a"):
                 pass
+
+
+class TestGraphSession(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.test_dir, "g.db")
+        g = _graph([("a", "b"), ("b", "c")], images=["a", "b", "c", "d"])
+        g.save(self.path)
+        self.session = GraphSession(Graph.load(self.path))
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir)
+
+    def test_pair(self):
+        session = self.session
+        session.movable, session.fixed = "a", "c"
+        self.assertEqual(pair_info(session.graph, session.movable, session.fixed).route, ("a", "b", "c"))
+        session.swap()
+        self.assertEqual((session.movable, session.fixed), ("c", "a"))
+
+    def test_edit_and_undo(self):
+        session, g = self.session, self.session.graph
+        session.apply_alignment("c", "d", TranslateParametric(x=7.0))  # New edge
+        session.apply_alignment("b", "a", TranslateParametric(x=8.0))  # Replaces a-b, stored the other way
+        with self.assertRaises(ValueError):  # Already connected via b
+            session.apply_alignment("a", "c", TranslateParametric(x=9.0))
+        session.delete_edge("b", "c")
+        self.assertEqual(g.edges["b"]["a"], TranslateParametric(x=8.0))
+        self.assertTrue(g.has_unsaved_changes)
+        for _ in range(3):
+            session.history.undo()
+        self.assertFalse(session.history.can_undo)
+        self.assertFalse(g.has_unsaved_changes)
+
+    def test_discard(self):
+        session = self.session
+        session.delete_edge("b", "c")
+        session.graph.add_node("e")  # Not in the file
+        session.movable, session.fixed = "a", "e"
+        session.discard()
+        self.assertIn("c", session.graph.edges["b"])
+        self.assertEqual((session.movable, session.fixed), ("a", None))  # "e" is gone
+        self.assertFalse(session.history.can_undo)
+        self.assertFalse(session.graph.has_unsaved_changes)
+        with self.assertRaises(ValueError):
+            GraphSession(Graph("unsaved")).discard()

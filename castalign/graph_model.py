@@ -183,3 +183,99 @@ class EdgeHistory:
         self.graph.edges.update(before)
         a, b = before
         return (a, b)
+
+
+class GraphSession:
+    """Graph window state, containing the graph, the chosen pair and the undo history.
+
+    Every change to the graph's edges should go through
+    :meth:`apply_alignment` and :meth:`delete_edge`, which ensures that the undo
+    history is properly recorded on :attr:`history` (see :class:`EdgeHistory`).
+
+    Saving is handled by the graph itself via :meth:`Graph.save`, and unsaved changes
+    are tracked by :attr:`Graph.has_unsaved_changes`.
+
+    Parameters
+    ----------
+    graph : castalign.graph.Graph
+        Graph to act on.
+    """
+
+    def __init__(self, graph: Graph):
+        self.graph = graph
+        #: Undo history of the session's edge changes.
+        self.history = EdgeHistory(graph)
+        #: The chosen movable node, or ``None``.
+        self.movable: str | None = None
+        #: The chosen fixed node, or ``None``.
+        self.fixed: str | None = None
+
+    def swap(self) -> None:
+        """Swap the movable and fixed nodes."""
+        self.movable, self.fixed = self.fixed, self.movable
+
+    def apply_alignment(self, frm: str, to: str, transform: Transform) -> None:
+        """Add or replace the edge from ``frm`` to ``to``, as one undoable step.
+
+        The change is made in memory only, until the graph is saved.
+
+        Parameters
+        ----------
+        frm, to : str
+            The aligned pair: usually the movable and the fixed node.
+        transform : castalign.base.Transform
+            Transform from ``frm`` to ``to``.
+
+        Raises
+        ------
+        KeyError
+            If either node is not in the graph.
+        ValueError
+            If ``frm`` and ``to`` are the same node, or are already connected
+            through other nodes (see :meth:`Graph.add_edge`).
+        """
+        with self.history.recording(frm, to):
+            update = to in self.graph.edges[frm]
+            self.graph.add_edge(frm, to, transform, update=update)
+
+    def delete_edge(self, a: str, b: str) -> None:
+        """Delete the edge between ``a`` and ``b``, as one undoable step.
+
+        The change is made in memory only, until the graph is saved.
+
+        Parameters
+        ----------
+        a, b : str
+            Edge endpoints.
+
+        Raises
+        ------
+        KeyError
+            If either node is not in the graph.
+        ValueError
+            If there is no edge between ``a`` and ``b``.
+        """
+        with self.history.recording(a, b):
+            if b not in self.graph.edges[a]:
+                raise ValueError(f"There is no edge between '{a}' and '{b}'.")
+            self.graph.remove_edge(a, b)
+
+    def discard(self) -> None:
+        """Discard unsaved changes by reloading the graph from its file.
+
+        That is the file it was last loaded from or saved to.  The undo history
+        is cleared, as is node selection for any nodes that no longer exist.
+
+        Raises
+        ------
+        ValueError
+            If the graph has never been loaded or saved.
+        """
+        if self.graph.filename is None:
+            raise ValueError("The graph has never been saved, so there is nothing to go back to.")
+        self.graph = Graph.load(self.graph.filename)
+        self.history = EdgeHistory(self.graph)
+        if self.movable not in self.graph.nodes:
+            self.movable = None
+        if self.fixed not in self.graph.nodes:
+            self.fixed = None
