@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 
 from castalign import Graph, TranslateParametric
-from castalign.graph_model import PairStatus, pair_info
+from castalign.graph_model import EdgeHistory, PairStatus, pair_info
 
 
 def _graph(edges, images=(), nodes=()):
@@ -51,3 +51,35 @@ class TestPairInfo(unittest.TestCase):
         for movable, fixed in [("a", "zz"), (None, "zz")]:
             with self.assertRaises(KeyError):
                 pair_info(self.g, movable, fixed)
+
+
+class TestEdgeHistory(unittest.TestCase):
+    def setUp(self):
+        self.g = _graph([("a", "b"), ("a", "c")], nodes=["d"])
+        self.history = EdgeHistory(self.g)
+
+    def test_undo_restores_edges_exactly(self):
+        g, history = self.g, self.history
+        before = repr(g.edges)
+        with history.recording("a", "b"):
+            g.remove_edge("a", "b")
+        with history.recording("c", "d"):
+            g.add_edge("c", "d", TranslateParametric(x=7.0))
+        with history.recording("c", "a"):
+            g.add_edge("c", "a", TranslateParametric(x=8.0), update=True)
+        self.assertEqual(history.undo(), ("c", "a"))  # Replaced transform comes back
+        self.assertEqual(history.undo(), ("c", "d"))  # Added edge goes
+        self.assertEqual(history.undo(), ("a", "b"))  # Deleted edge comes back...
+        self.assertEqual(repr(g.edges), before)  # ...in its place among a's neighbours
+        self.assertFalse(history.can_undo)
+
+    def test_nothing_recorded_if_edge_unchanged(self):
+        with self.history.recording("a", "b"):
+            pass
+        self.assertFalse(self.history.can_undo)
+        with self.assertRaises(KeyError):
+            with self.history.recording("a", "zz"):
+                pass
+        with self.assertRaises(ValueError):
+            with self.history.recording("a", "a"):
+                pass
