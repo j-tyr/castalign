@@ -17,6 +17,7 @@ dependencies = [
   "imageio-ffmpeg",
   "threadpoolctl",
   "pyqt6",
+  "networkx",
 ]
 
 license = "MIT"
@@ -140,7 +141,7 @@ exclude = ["*.md", "docs/scripts/*"]
 [[tool.mypy.overrides]]
 module = [
   "scipy", "scipy.*", "threadpoolctl", "cupy", "cupyx.*",
-  "graphviz", "napari", "magicgui", "vispy", "qtpy",
+  "graphviz", "napari", "magicgui", "vispy", "qtpy", "networkx",
 ]
 ignore_missing_imports = true
 
