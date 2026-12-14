@@ -8,6 +8,7 @@ import scipy.ndimage
 import vispy
 
 from . import utils
+from ._napari_close import ask_before_closing_with_changes
 from .base import AffineTransform, FlipParametric, Identity, PointTransform, Transform
 from .ndarray_shifted import ndarray_shifted
 
@@ -147,9 +148,9 @@ def alignment_gui(
     and right clicking selects the nearest local maximum of a low pass filtered
     image.)  The transform can be applied in real-time with each change, or
     applied by clicking a button.  When the GUI is closed, this function returns
-    the most recent transform to be applied.  (So, if you have selected
-    additional points but not yet visualised them by clicking "Apply transform",
-    the most recently added points will not be included.)
+    the most recent transform to be applied.  If points or parameters have
+    changed since then, closing asks first whether to apply them, discard them
+    (returning the transform last applied), or go back.
 
     The base image(s) and movable image(s( can be any of the following:
 
@@ -295,6 +296,7 @@ def alignment_gui(
     is_point_transform = issubclass(transform, PointTransform)
     _prev_matrix = None  # A special case optimisation for linear transforms
     _prev_translate = None  # A special case optimisation for linear transforms
+    changed_since_applied = False  # Points or parameters changed since the last apply_transform
     v = napari.Viewer()
     # v.window._qt_viewer._dockLayerList.setVisible(False)
     # v.window._qt_viewer._dockLayerControls.setVisible(False)
@@ -446,7 +448,7 @@ def alignment_gui(
 
         # Step 3: Process movable layer click
         def movable_click_callback(viewer, e):
-            nonlocal tform
+            nonlocal tform, changed_since_applied
             if e.type != "mouse_press":
                 return
             # If right click, find the nearby peak
@@ -461,6 +463,7 @@ def alignment_gui(
             # Step 3a: Process movable layer click
             base_points.append(temp_points[0])
             movable_points.append(pretransform.transform(utils.invert_transform_numerical(tform, pos)))
+            changed_since_applied = True
             for layer_movable in layers_movable:
                 layer_movable.mouse_drag_callbacks.pop()
             for layer_base in layers_base:
@@ -492,6 +495,7 @@ def alignment_gui(
 
         # Step 2: Processe base layer click
         def remove_click_callback(viewer, e):
+            nonlocal changed_since_applied
             if e.type != "mouse_press":
                 return
             v.mouse_drag_callbacks.pop()
@@ -505,6 +509,7 @@ def alignment_gui(
             ind = np.argmin(dists_base) if np.min(dists_base) < np.min(dists_movable) else np.argmin(dists_movable)
             base_points.pop(ind)
             movable_points.pop(ind)
+            changed_since_applied = True
             # Step 2b: Clean up
             if len(base_points) > 0:
                 layer_base_points.data = base_points
@@ -531,46 +536,60 @@ def alignment_gui(
 
     def apply_transform(*args, transform=None, force=True, **kwargs):
         # kwargs here are extra parameters to pass to the transform.
-        nonlocal tform, movable_points, params, _prev_matrix, _prev_translate
-        if transform is not None:
-            tform = transform
+        nonlocal tform, movable_points, params, _prev_matrix, _prev_translate, changed_since_applied
+        previous = tform
+        try:
+            if transform is not None:
+                tform = transform
+                if is_point_transform:
+                    layer_movable_points.data = tform.transform(pretransform.inverse_transform(movable_points))
+                    layer_movable_points.refresh()
+            elif is_point_transform:
+                if movable_points is not None and len(movable_points) > 0:
+                    tform = tform_type(points_start=movable_points, points_end=base_points, **params)
+                    layer_movable_points.data = tform.transform(pretransform.inverse_transform(movable_points))
+                else:
+                    tform = pretransform
+                    layer_movable_points.data = np.asarray([])
+                layer_movable_points.refresh()
+            else:
+                tform = tform_type(**params)
+            for b in buttons:  # Disable buttons while applying transform
+                b.enabled = False
+            for layer_movable, mi in zip(layers_movable, movable_image_img):
+                # This if statement is a special case optimisation for
+                # AffineTransforms only to avoid rerending the image if only the
+                # origin/translation has changed.
+                if (
+                    force
+                    or _prev_matrix is None
+                    or (not isinstance(tform, AffineTransform))
+                    or (isinstance(tform, AffineTransform) and np.any(_prev_matrix != tform.matrix))
+                ):
+                    tfi = tform.transform_image(
+                        mi, output_size=outsize, labels=utils.image_is_label(mi), force_size=False
+                    )
+                    layer_movable.data = tfi
+                    layer_movable.translate = tform.origin_and_maxpos(mi, output_size=outsize, force_size=False)[0]
+                else:
+                    # This is complicated due to the possibility of dragging a cropped image out of the crop boundaries
+                    layer_movable.translate = _prev_translate - tform.shift
+                layer_movable.refresh()
+            if isinstance(tform, AffineTransform) and (np.any(_prev_matrix != tform.matrix) or force):
+                _prev_matrix = tform.matrix
+                _prev_translate = tform.origin_and_maxpos(mi, output_size=outsize, force_size=False)[0] + tform.shift
+        except Exception:
+            # Couldn't fit or draw the transform (e.g. too few points): keep the previous one
+            tform = previous
             if is_point_transform:
                 layer_movable_points.data = tform.transform(pretransform.inverse_transform(movable_points))
                 layer_movable_points.refresh()
-        elif is_point_transform:
-            if movable_points is not None and len(movable_points) > 0:
-                tform = tform_type(points_start=movable_points, points_end=base_points, **params)
-                layer_movable_points.data = tform.transform(pretransform.inverse_transform(movable_points))
-            else:
-                tform = pretransform
-                layer_movable_points.data = np.asarray([])
-            layer_movable_points.refresh()
-        else:
-            tform = tform_type(**params)
-        for b in buttons:  # Disable buttons while applying transform
-            b.enabled = False
-        for layer_movable, mi in zip(layers_movable, movable_image_img):
-            # This if statement is a special case optimisation for
-            # AffineTransforms only to avoid rerending the image if only the
-            # origin/translation has changed.
-            if (
-                force
-                or _prev_matrix is None
-                or (not isinstance(tform, AffineTransform))
-                or (isinstance(tform, AffineTransform) and np.any(_prev_matrix != tform.matrix))
-            ):
-                tfi = tform.transform_image(mi, output_size=outsize, labels=utils.image_is_label(mi), force_size=False)
-                layer_movable.data = tfi
-                layer_movable.translate = tform.origin_and_maxpos(mi, output_size=outsize, force_size=False)[0]
-            else:
-                # This is complicated due to the possibility of dragging a cropped image out of the crop boundaries
-                layer_movable.translate = _prev_translate - tform.shift
-            layer_movable.refresh()
-        if isinstance(tform, AffineTransform) and (np.any(_prev_matrix != tform.matrix) or force):
-            _prev_matrix = tform.matrix
-            _prev_translate = tform.origin_and_maxpos(mi, output_size=outsize, force_size=False)[0] + tform.shift
+            for b in buttons:
+                b.enabled = True
+            raise
         for b in buttons:  # Turn buttons back on when transform is done
             b.enabled = True
+        changed_since_applied = False
 
     def set_point_size(zoom=None):
         if zoom is None:
@@ -629,7 +648,9 @@ def alignment_gui(
             w = magicgui.widgets.FloatSpinBox(value=pv, label=p + ":", min=-np.inf, max=np.inf)
 
         def widget_callback(*args, p=p, w=w):
+            nonlocal changed_since_applied
             params[p] = w.value
+            changed_since_applied = True
             if dynamic_update.value:
                 apply_transform(force=False)
 
@@ -650,6 +671,7 @@ def alignment_gui(
         v.camera.events.zoom.connect(set_point_size)
         set_point_size()
     apply_transform()
+    ask_before_closing_with_changes(v, lambda: changed_since_applied, apply_transform)
     v.show(block=True)
     print(tform)
     return tform
@@ -896,7 +918,16 @@ q: quit
     return t
 
 
-def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, references=[], start=None, crop=False):
+def align_interactive(
+    nodes_movable,
+    nodes_fixed,
+    graph=None,
+    transform=None,
+    references=[],
+    start=None,
+    crop=False,
+    write_to_graph=True,
+):
     """Align images with a GUI using chains of transforms
 
     This is the primary tool used to align images in CASTalign.  It can be used
@@ -926,6 +957,12 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
     all major actions.  If a graph is provided, transforms can be written back
     to the graph and optionally saved to disk.
 
+    With ``write_to_graph=False`` (as the graph window uses it), the dialog
+    never changes the graph or writes it to disk.  "Apply to graph (s)" closes
+    the dialog and returns the transform for the caller to apply.  Closing any
+    other way with a transform that differs from the starting one asks first:
+    apply it, discard it, or go back.
+
     Parameters
     ----------
     nodes_movable : ndarray, str, or sequence
@@ -946,11 +983,17 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
         Cropping option forwarded to ``alignment_gui`` for preview rendering.
         Supports the same values as ``alignment_gui`` (``False``, ``True``,
         ``(zmax, ymax, xmax)``, or full min/max bounds per axis).
+    write_to_graph : bool, optional
+        If ``True`` (default), "Save to graph (s)" adds the transform to
+        ``graph`` and "Save to graph and write to disk (S)" also saves it.  If
+        ``False``, neither is offered: see above.
 
     Returns
     -------
-    Transform
-        Final transform selected in the GUI workflow.
+    Transform or None
+        Final transform selected in the GUI workflow.  With
+        ``write_to_graph=False``, the transform to apply, or ``None`` if it was
+        discarded or not changed.
 
     """
     from qtpy import QtCore, QtWidgets
@@ -1100,6 +1143,8 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
 
     quit_button = QtWidgets.QPushButton("Quit")
     root.addWidget(quit_button)
+    t_start = t  # For write_to_graph=False: has the transform changed?
+    applied = False  # For write_to_graph=False: was "Apply to graph" chosen?
 
     def _set_status(msg="", level="error"):
         if msg is None or len(str(msg)) == 0:
@@ -1147,7 +1192,7 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
         in_prefix_mode = _pending_prefix is not None
         is_point = isinstance(t, PointTransform)
         has_refs = len(refs_saved) > 0 or len(refs_current) > 0
-        can_save = graph is not None
+        can_save = graph is not None or not write_to_graph
         for b in all_buttons:
             b.setEnabled(not in_prefix_mode)
         if in_prefix_mode:
@@ -1287,6 +1332,45 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
         _set_status(f"Saved transform to: {filename}", level="info")
         _refresh()
 
+    def _run_apply_to_graph():
+        """write_to_graph=False: close the dialog, returning the transform to apply."""
+        nonlocal applied
+        applied = True
+        dlg.accept()
+
+    _dlg_reject_base = dlg.reject
+
+    def _run_close():
+        """Quit, Esc or the window's close button."""
+        nonlocal applied
+        if write_to_graph:
+            dlg.accept()
+            return
+        if t != t_start:
+            box = QtWidgets.QMessageBox(dlg)
+            box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+            box.setWindowTitle("Transform not applied")
+            box.setText("This transform hasn't been applied to the graph.")
+            box.setInformativeText(
+                "Apply to graph: apply it and close.\n"
+                "Discard: close without changing the graph.\n"
+                "Go back: return to the alignment."
+            )
+            button_apply = box.addButton("Apply to graph", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            button_discard = box.addButton("Discard", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+            button_back = box.addButton("Go back", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(button_apply)
+            box.setEscapeButton(button_back)
+            box.exec()
+            if box.clickedButton() is button_apply:
+                applied = True
+            elif box.clickedButton() is not button_discard:
+                return  # Go back: the dialog stays open
+        _dlg_reject_base()
+
+    if not write_to_graph:
+        dlg.reject = _run_close  # Esc and the window's close button
+
     def _run_extend_or_convert(mode, key):
         nonlocal _pending_prefix
         _push_history()
@@ -1336,10 +1420,14 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
             _run_toggle_refs()
             return True
         if ch == "s":
-            _run_save(write_to_disk=False)
+            if write_to_graph:
+                _run_save(write_to_disk=False)
+            else:
+                _run_apply_to_graph()
             return True
         if ch == "S":
-            _run_save(write_to_disk=True)
+            if write_to_graph:
+                _run_save(write_to_disk=True)
             return True
         if ch == "w":
             _run_save_transform_to_disk()
@@ -1349,7 +1437,7 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
             _refresh()
             return True
         if ch == "q":
-            dlg.accept()
+            _run_close()
             return True
         return False
 
@@ -1434,13 +1522,18 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
 
     button_save = QtWidgets.QPushButton("Save to graph (s)")
     button_save.setIcon(save_icon)
-    button_save.clicked.connect(lambda checked=False: _run_save(write_to_disk=False))
+    button_save.clicked.connect(lambda checked=False: _handle_keypress_char("s"))
+    if not write_to_graph:
+        button_save.setText("Apply to graph (s)")
+        button_save.setIcon(QtWidgets.QApplication.style().standardIcon(QtWidgets.QStyle.SP_DialogApplyButton))
+        button_save.setToolTip("Close and apply this transform to the graph (saving to disk is done from the graph)")
     layout_modify.addWidget(button_save, 2, 0)
     all_buttons.append(button_save)
 
     button_save_disk = QtWidgets.QPushButton("Save to graph and write to disk (S)")
     button_save_disk.setIcon(save_icon)
     button_save_disk.clicked.connect(lambda checked=False: _run_save(write_to_disk=True))
+    button_save_disk.setVisible(write_to_graph)
     layout_modify.addWidget(button_save_disk, 2, 1)
     all_buttons.append(button_save_disk)
 
@@ -1481,7 +1574,7 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
 
     quit_button.setText("Quit (q)")
     button_copy_current.clicked.connect(_copy_current_transform)
-    quit_button.clicked.connect(dlg.accept)
+    quit_button.clicked.connect(lambda checked=False: _run_close())
     all_buttons.append(quit_button)
 
     _refresh()
@@ -1494,6 +1587,8 @@ def align_interactive(nodes_movable, nodes_fixed, graph=None, transform=None, re
     if _created_app:
         app.quit()
 
+    if not write_to_graph:
+        return t if applied else None
     return t
 
 
