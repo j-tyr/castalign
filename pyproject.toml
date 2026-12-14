@@ -35,6 +35,9 @@ classifiers = [
     "Topic :: Multimedia :: Graphics",
 ]
 
+[project.scripts]
+castalign = "castalign.cli:main"
+
 [project.urls]
 "Homepage" = "https://github.com/mwshinn/castalign"
 "Documentation" = "https://castalign.readthedocs.io/en/latest/"
