@@ -37,6 +37,7 @@ class GraphWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.session = session
         self._viewers: list[GraphViewer] = []  # Keep open napari viewers alive
+        self._aligning = False  # True while an alignment window is open
         self.widget = GraphWidget(session, self)
         self.setCentralWidget(self.widget)
         self.widget.pairRequested.connect(self.set_pair)
@@ -100,6 +101,7 @@ class GraphWindow(QtWidgets.QMainWindow):
         from .gui import align_interactive  # Imports napari, so only when needed
 
         self.setEnabled(False)  # Nested event loops still deliver events to this window
+        self._aligning = True  # The window manager can still close it: see closeEvent
         self.statusBar().showMessage(f"Aligning {movable} -> {fixed}...")
         try:
             # Starts from the graph's current transform for the pair, if any
@@ -109,6 +111,7 @@ class GraphWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.critical(self, "Alignment failed", f"{type(e).__name__}: {e}")
             return
         finally:
+            self._aligning = False
             self.setEnabled(True)
             self.raise_()
             self.activateWindow()
@@ -285,8 +288,11 @@ class GraphWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, self.widget.fit)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        """Close only if there are no unsaved changes, or the user saves or discards them."""
-        if self._ok_to_leave():
+        """Close only if no alignment is open and there are no unsaved changes, or the user saves or discards them."""
+        if self._aligning:
+            self.statusBar().showMessage("Close the alignment window first.", 5000)
+            event.ignore()
+        elif self._ok_to_leave():
             event.accept()
         else:
             event.ignore()
