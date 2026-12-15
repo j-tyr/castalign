@@ -5,7 +5,7 @@ import unittest
 
 import castalign as ca
 from castalign import Graph, Identity
-from castalign.graph_layout import edge_label, identity_groups, layout, transform_steps
+from castalign.graph_layout import edge_label, edges_once, identity_groups, layout, transform_steps
 
 
 def _graph(edges):
@@ -18,6 +18,13 @@ def _graph(edges):
     for i, edge in enumerate(edges):
         g.add_edge(edge[0], edge[1], edge[2] if len(edge) == 3 else ca.TranslateParametric(x=float(i + 1)))
     return g
+
+
+def _distance_to_segment(p, a, b):
+    (px, py), (ax, ay), (bx, by) = p, a, b
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+    return math.dist(p, (ax + t * dx, ay + t * dy))
 
 
 def _random_tree(n, seed):
@@ -54,13 +61,47 @@ class TestLayout(unittest.TestCase):
         positions = layout(g).positions
         self.assertLess(math.dist(positions["hub"], positions["x"]), 2.0)
 
-    def test_identity_members_side_by_side(self):
+    def test_identity_members_in_a_row_across_the_edge(self):
         g = _graph([("hub", "p0"), ("p0", "p0_seg", Identity()), ("hub", "p1")])
         result = layout(g, node_spacing=2.0)
-        (x0, y0), (x1, y1) = result.positions["p0"], result.positions["p0_seg"]
-        self.assertAlmostEqual(y0, y1)
-        self.assertAlmostEqual(x1 - x0, 2.0)
+        p0, seg, hub = (result.positions[n] for n in ("p0", "p0_seg", "hub"))
+        self.assertAlmostEqual(math.dist(p0, seg), 2.0)
+        mid = ((p0[0] + seg[0]) / 2, (p0[1] + seg[1]) / 2)
+        along, edge = (seg[0] - p0[0], seg[1] - p0[1]), (mid[0] - hub[0], mid[1] - hub[1])
+        self.assertAlmostEqual(along[0] * edge[0] + along[1] * edge[1], 0.0)  # Row at right angles to the edge
         self.assertEqual(result.groups, (("p0", "p0_seg"),))
+
+    def test_edges_dont_run_through_rows(self):
+        # As example.db: the root has two children, each with a row of channels, and a chain.
+        g = _graph(
+            [
+                ("atlas", "d1_green"),
+                ("atlas", "d2_green"),
+                ("d2_green", "d3_green"),
+                ("d1_green", "d1_red", Identity()),
+                ("d1_green", "d1_seg", Identity()),
+                ("d2_green", "d2_red", Identity()),
+                ("d3_green", "d3_red", Identity()),
+            ]
+        )
+        positions = layout(g).positions
+        for a, b in [("atlas", "d1_green"), ("atlas", "d2_green"), ("d2_green", "d3_green")]:
+            for node in g.nodes:
+                if node not in (a, b):
+                    gap = _distance_to_segment(positions[node], positions[a], positions[b])
+                    self.assertGreater(gap, 0.3, f"{a}-{b} passes {node}")
+
+    def test_wide_rows_get_room(self):
+        # One child has 8 leaves, the other a single row of 8: both need the same room on their ring.
+        g = _graph(
+            [("hub", "a"), ("hub", "b"), ("b", "b0")]
+            + [("a", f"a{i}") for i in range(8)]
+            + [("b0", f"b0_c{i}", Identity()) for i in range(7)]
+        )
+        positions = layout(g).positions
+        edges = [(a, b) for a, b in edges_once(g) if not isinstance(g.edges[a][b], Identity)]
+        longest = max(math.dist(positions[a], positions[b]) for a, b in edges)
+        self.assertLess(longest, 4.5)  # 5.0 when the row got 1/9 of the circle, like a single leaf
 
     def test_nodes_never_too_close(self):
         for seed in range(4):
