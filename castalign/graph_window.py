@@ -198,6 +198,8 @@ class GraphWindow(QtWidgets.QMainWindow):
         """Save to a new file.  Returns ``True`` if saved."""
         graph = self.session.graph
         start = graph.filename or ""
+        if _is_npz(graph):  # Can only be saved as .db
+            start = os.path.splitext(start)[0] + ".db"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save graph as", start, "Graph files (*.db)")
         if not path:
             return False
