@@ -381,6 +381,9 @@ To define a transform between nodes, use
 <a href="api_graphs.html#castalign.graph.Graph.add_edge"><code>g.add_edge(node1, node2, tform)</code></a>.
 As elsewhere in CASTalign, this follows a "from -> to" convention:
 ``tform`` maps from ``node1`` into ``node2``.
+Each pair of nodes can be connected by only one route, so that there is only
+one transform between them: adding an edge between nodes that are already
+connected through other nodes raises an error.
 
 Graphs also support shorthand indexing, which is equivalent to the explicit
 methods above:

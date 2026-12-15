@@ -159,3 +159,27 @@ def convert_reference_nodes(graph, references):
         message += " Could not compute (left without an image): "
         message += "; ".join(f"{n} ({reason})" for n, reason in failed.items()) + "."
     print(message)
+
+
+def warn_about_cycles(graph):
+    """Warn if a graph loaded from an older file has cycles.
+
+    Older versions of castalign allowed more than one route between two nodes
+    (a cycle).  Such a graph still loads and saves, but edges can't be added
+    between nodes that are already connected.
+
+    Parameters
+    ----------
+    graph : castalign.graph.Graph
+        A Graph just loaded from the file.
+    """
+    cycle = graph._is_acyclic()
+    if cycle is True:
+        return
+    n_edges = sum(len(neighbours) for neighbours in graph.edges.values()) // 2
+    n_to_remove = n_edges - len(graph.nodes) + len(graph.connected_components())
+    print(
+        "This graph has cycles (more than one route between some nodes), which are no longer "
+        f"supported. For example: {' -> '.join(cycle)}. Removing {n_to_remove} edge(s) would "
+        "leave none."
+    )
