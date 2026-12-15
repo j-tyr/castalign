@@ -117,6 +117,8 @@ class GraphWindow(QtWidgets.QMainWindow):
             self.activateWindow()
         if result is None:
             self.statusBar().showMessage("Alignment closed without changes.", 5000)
+        elif session.graph.edges[movable].get(fixed) == result:
+            self.statusBar().showMessage(f"The alignment {movable} -> {fixed} is unchanged.", 5000)
         else:
             session.apply_alignment(movable, fixed, result)
             self.statusBar().showMessage(f"Applied the alignment {movable} -> {fixed}. Undo with Ctrl+Z.", 8000)
