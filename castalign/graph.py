@@ -9,13 +9,18 @@ import numpy as np
 from . import base as transform
 from . import ndarray_shifted as ndarray_shifted
 from . import utils
-from .compat import CURRENT_FILE_FORMAT_VERSION, apply_legacy_class_remappings, get_legacy_eval_namespace
+from .compat import (
+    CURRENT_FILE_FORMAT_VERSION,
+    apply_legacy_class_remappings,
+    convert_reference_nodes,
+    get_legacy_eval_namespace,
+)
 
 
 class Graph:
     """Store 3D image nodes and transforms between node spaces.
 
-    Nodes can store image data directly or reference another node's image.
+    Nodes can store image data.
     Edges store transforms between node coordinate systems.
     """
 
@@ -35,13 +40,11 @@ class Graph:
         # node_images is a cache. It can contain:
         # - an ndarray if the image is loaded.
         # - None if the image exists in the DB but is not loaded.
-        # - a 'ref:other_node' string if it's a reference to another node.
         # Keys are all nodes that have an associated image.
         self.node_images = {}
 
         # compressed_node_images stores "dirty" images that need to be saved to the database.
-        # Format: {node_name: (compressed_data, info)} for image data
-        #      or {node_name: (ref_node_name, [])} for a reference
+        # Format: {node_name: (compressed_data, info)}
         self.compressed_node_images = {}
 
         # filename records the graph's file: the one it was loaded from or last saved to,
@@ -162,9 +165,8 @@ class Graph:
         name : str or slice
             - ``str``: node name to add.
             - ``slice`` ``"from":"to"``: edge to set.
-        value : ndarray, str, or transform.Transform
-            Node image/reference for node assignment, or transform for edge
-            assignment.
+        value : ndarray or transform.Transform
+            Node image for node assignment, or transform for edge assignment.
 
         Examples
         --------
@@ -335,7 +337,6 @@ class Graph:
                 node_name TEXT PRIMARY KEY,
                 data BLOB,
                 info TEXT,
-                ref_node TEXT,
                 FOREIGN KEY(node_name) REFERENCES nodes(name) ON DELETE CASCADE
             )
         """)
@@ -365,19 +366,11 @@ class Graph:
             if image_entries_to_delete:
                 cur.executemany("DELETE FROM node_images WHERE node_name = ?", [(n,) for n in image_entries_to_delete])
 
-            for node_name, compressed_value in self.compressed_node_images.items():
-                if isinstance(compressed_value[0], str) and compressed_value[1] == []:  # Reference node
-                    ref_node = compressed_value[0]
-                    cur.execute(
-                        "INSERT OR REPLACE INTO node_images (node_name, data, info, ref_node) VALUES (?, NULL, NULL, ?)",
-                        (node_name, ref_node),
-                    )
-                else:  # Actual image data
-                    data, info = compressed_value
-                    cur.execute(
-                        "INSERT OR REPLACE INTO node_images (node_name, data, info, ref_node) VALUES (?, ?, ?, NULL)",
-                        (node_name, data, str(info)),
-                    )
+            for node_name, (data, info) in self.compressed_node_images.items():
+                cur.execute(
+                    "INSERT OR REPLACE INTO node_images (node_name, data, info) VALUES (?, ?, ?)",
+                    (node_name, data, str(info)),
+                )
 
             con.commit()
             # Only update self.filename now, so a failed save leaves the graph pointing
@@ -461,15 +454,20 @@ class Graph:
             cur.execute("SELECT name FROM nodes")
             g.nodes = list(sorted([row[0] for row in cur.fetchall()]))
 
-            cur.execute("SELECT node_name, ref_node FROM node_images")
-            for node_name, ref_node in cur.fetchall():
-                if ref_node is not None:
-                    g.node_images[node_name] = f"ref:{ref_node}"
-                else:
-                    g.node_images[node_name] = None
+            cur.execute("SELECT node_name FROM node_images")
+            for (node_name,) in cur.fetchall():
+                g.node_images[node_name] = None
             g._saved = g._saved_state()
+
+            # Files from older versions of castalign may have reference nodes
+            references = {}
+            cur.execute("PRAGMA table_info(node_images)")
+            if "ref_node" in [row[1] for row in cur.fetchall()]:
+                cur.execute("SELECT node_name, ref_node FROM node_images WHERE ref_node IS NOT NULL")
+                references = dict(cur.fetchall())
         finally:
             con.close()
+        convert_reference_nodes(g, references)  # Does nothing if there are none
         return g
 
     @classmethod
@@ -509,45 +507,30 @@ class Graph:
             g.node_metadata = {}
 
         node_image_keys = f.get("nodeimage_keys", [])
+        references = {}
         for i, n_bytes in enumerate(node_image_keys):
             n = str(n_bytes)
-            compressed_value = (f[f"nodeimage_{i}"], f[f"nodeimageinfo_{i}"])
-
-            info_obj = compressed_value[1]
-            try:
-                # Handle old format where string reference info was an empty ndarray
-                is_ref = info_obj.size == 0
-            except AttributeError:
-                is_ref = False
-
-            if is_ref:
-                ref_node_name = str(compressed_value[0])
-                g.compressed_node_images[n] = (ref_node_name, [])
-                g.node_images[n] = f"ref:{ref_node_name}"
+            data = f[f"nodeimage_{i}"]
+            info = f[f"nodeimageinfo_{i}"]
+            if info.size == 0:  # A reference node, stored as (referenced node, [])
+                references[n] = str(data)
             else:
-                data = compressed_value[0]
-                info = list(compressed_value[1])
                 g.compressed_node_images[n] = (data, [i.item() for i in info])  # Avoid numpy printing datatypes
                 g.node_images[n] = None
 
         g.filename = filename
+        convert_reference_nodes(g, references)  # Does nothing if there are no reference nodes
         return g
 
     def add_node(self, name, image=None, compression="normal", metadata=None):
-        """Add a node, optionally with image data or an image reference.
-
-        Setting the image to be a reference (the name of another node with image
-        data) can be used if the image data for this node can be computed from
-        that of another node.  For instance, one node might be identical to
-        another node but have a different voxel size (see example).
+        """Add a node, optionally with image data.
 
         Parameters
         ----------
         name : str
             New node name.
-        image : ndarray or str or None, optional
+        image : ndarray or None, optional
             - ``ndarray``: 2D or 3D image (2D is interpreted as ``(1, Y, X)``).
-            - ``str``: name of another existing node with an image.
             - ``None``: no image attached.
         compression : {'low', 'normal', 'high', 'label'}, optional
             Compression level for stored ndarray image data.
@@ -563,28 +546,19 @@ class Graph:
         ::
 
             >>> g.add_node("session1", image=session1_vol)
-            >>> g.add_node("session1_1umvoxels", image="session1")
-            >>> g.add_edge("session1", "session1_1umvoxels", RescaleParametric(z=1, x=.3, y=.3))
 
         """
-        # Image can either be a 3-dimensional ndarray or a string of another node
         assert name not in self.nodes, f"Node '{name}' already exists"
         if image is not None:
-            if isinstance(image, str):
-                assert image in self.nodes, f"Referenced node '{image}' for new node '{name}' does not exist"
-                self.compressed_node_images[name] = (image, [])
-                self.node_images[name] = f"ref:{image}"
-            else:
-                if image.ndim == 2:
-                    image = image[None]
-                compressed = utils.compress_image(image, level=compression)
-                self.compressed_node_images[name] = compressed
-                self.node_images[name] = image
+            if image.ndim == 2:
+                image = image[None]
+            compressed = utils.compress_image(image, level=compression)
+            self.compressed_node_images[name] = compressed
+            self.node_images[name] = image
         if metadata is not None:
             self.node_metadata[name] = metadata
         self.nodes.append(name)
         self.edges[name] = {}
-        # TODO this doesn't handle the case where other node images refer to the given node
 
     def remove_node(self, name):
         """Remove a node and all incident edges.
@@ -617,8 +591,8 @@ class Graph:
         ----------
         name : str
             Node name.
-        image : ndarray or str or None, optional
-            New image volume, reference node name, or ``None`` to remove image.
+        image : ndarray or None, optional
+            New image volume, or ``None`` to remove image.
             2D input is promoted to ``(1, Y, X)``.
         compression : {'low', 'normal', 'high', 'label'}, optional
             Compression level for stored ndarray image data.
@@ -636,16 +610,11 @@ class Graph:
                 del self.compressed_node_images[name]
             return
 
-        if isinstance(image, str):
-            assert image in self.nodes, f"Referenced node '{image}' for node '{name}' does not exist"
-            self.compressed_node_images[name] = (image, [])
-            self.node_images[name] = f"ref:{image}"
-        else:
-            if image.ndim == 2:
-                image = image[None]
-            compressed = utils.compress_image(image, level=compression)
-            self.compressed_node_images[name] = compressed
-            self.node_images[name] = image
+        if image.ndim == 2:
+            image = image[None]
+        compressed = utils.compress_image(image, level=compression)
+        self.compressed_node_images[name] = compressed
+        self.node_images[name] = image
 
     def add_edge(self, frm, to, transform, update=False):
         """Add or update a transform edge between two nodes.
@@ -786,23 +755,9 @@ class Graph:
             for node, image in self.node_images.items()
             if isinstance(image, np.ndarray) and node not in self.compressed_node_images
         ]
-        if not nodes_to_unload:
-            return
-        # Re-fetch the correct placeholders from the database.
-        con = sqlite3.connect(f"file:{self.filename}?mode=ro", uri=True)
-        cur = con.cursor()
-        try:
-            placeholders = ",".join("?" * len(nodes_to_unload))
-            cur.execute(
-                f"SELECT node_name, ref_node FROM node_images WHERE node_name IN ({placeholders})", nodes_to_unload
-            )
-            for node_name, ref_node in cur.fetchall():
-                if ref_node is not None:
-                    self.node_images[node_name] = f"ref:{ref_node}"
-                else:
-                    self.node_images[node_name] = None
-        finally:
-            con.close()
+        # These images are all in the graph's file, so get_image can read them again.
+        for node in nodes_to_unload:
+            self.node_images[node] = None
 
     def get_chain(self, frm, to):
         """Return a node path from ``frm`` to ``to``.
@@ -914,11 +869,6 @@ class Graph:
         -------
         ndarray
             Node image data.
-
-        Notes
-        -----
-        If the node image is a reference (``"ref:other_node"``), the referenced
-        image is transformed into this node's space and returned.
         """
         if node not in self.nodes:
             raise KeyError(f"Node '{node}' does not exist.")
@@ -929,11 +879,6 @@ class Graph:
         cached_value = self.node_images[node]
         if isinstance(cached_value, np.ndarray):
             return cached_value
-        if isinstance(cached_value, str) and cached_value.startswith("ref:"):
-            imnode = cached_value.split(":", 1)[1]
-            transformed_image = self.get_transform(imnode, node).transform_image(self.get_image(imnode))
-            self.node_images[node] = transformed_image
-            return transformed_image
         # If it is not cached, we will need to decompress.
         if cached_value is None:
             # Look for the compressed image in the dirty images, and if you
@@ -947,7 +892,7 @@ class Graph:
                 con = sqlite3.connect(f"file:{self.filename}?mode=ro", uri=True)
                 cur = con.cursor()
                 try:
-                    cur.execute("SELECT data, info FROM node_images WHERE node_name = ? AND ref_node IS NULL", (node,))
+                    cur.execute("SELECT data, info FROM node_images WHERE node_name = ?", (node,))
                     row = cur.fetchone()
                     if row is None:
                         raise RuntimeError(f"Image for node '{node}' not found in database '{self.filename}'.")

@@ -1,5 +1,7 @@
 import re
 
+import numpy as np
+
 CURRENT_FILE_FORMAT_VERSION = 2
 
 LEGACY_CLASS_NAME_REMAPPINGS = {
@@ -96,3 +98,64 @@ def apply_legacy_class_remappings(text):
     for old, new in sorted(LEGACY_CLASS_NAME_REMAPPINGS.items(), key=lambda kv: -len(kv[0])):
         remapped = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(old)}(?![A-Za-z0-9_])", new, remapped)
     return remapped
+
+
+def convert_reference_nodes(graph, references):
+    """Replace "reference" nodes from an older file with regular nodes.
+
+    Older versions of castalign let a node be defined as a "reference" node, i.e.,
+    one whose image wasn't stored permanently but was computed from a combination of
+    a *referenced* node's image and a transform path between the two. This feature
+    has been dropped; this function computes a reference node's image once (when the
+    file is loaded) and stores it on the node as a regular image, saved to the .db
+    when the Graph is next saved. A node whose image can't be computed is left without
+    an image.
+
+    Parameters
+    ----------
+    graph : castalign.graph.Graph
+        A Graph just loaded from the file.
+    references : dict
+        ``{node: referenced_node}`` for each reference node.  Nothing is done if
+        it's empty.
+    """
+    if len(references) == 0:
+        return
+
+    pending = dict(references)
+    failed = {}
+
+    def convert(node):
+        source = pending.pop(node)
+        graph.node_images.pop(node, None)  # Drop the image placeholder until we compute it below (if we can)
+        if source in pending:  # The source is a reference node too and needs converting first
+            convert(source)
+        try:
+            tform = graph.get_transform(source, node)
+            source_image = graph.get_image(source)
+            image = tform.transform_image(source_image)
+            # Stored images have no origin (they start at 0), so an image moved elsewhere (an
+            # ndarray_shifted with an origin) would be misplaced if stored as it is.
+            # I don't think this is a common or meaningful case so dropping the image is simplest.
+            # Reference nodes for rescaling, Identity or flips with their thickness set,
+            # which don't move images, should be computed cleanly.
+            if np.any(getattr(image, "origin", 0) != 0):
+                raise RuntimeError("the image doesn't start at 0 in this node's space")
+            graph.replace_node_image(node, np.asarray(image))  # Add the computed image to the node
+        except Exception as e:
+            failed[node] = str(e)
+
+    for node in references:
+        if node in pending:
+            convert(node)
+    message = (
+        f"This file has {len(references)} reference node(s), whose image was computed from "
+        "another node's image. Reference nodes are no longer supported."
+    )
+    done = [n for n in references if n not in failed]
+    if len(done) > 0:
+        message += f" Their images were computed now and will be saved as ordinary images: {', '.join(done)}."
+    if len(failed) > 0:
+        message += " Could not compute (left without an image): "
+        message += "; ".join(f"{n} ({reason})" for n, reason in failed.items()) + "."
+    print(message)

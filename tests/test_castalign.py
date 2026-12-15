@@ -1,5 +1,8 @@
+import contextlib
+import io
 import os
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -541,11 +544,6 @@ class TestGraph(unittest.TestCase):
         with self.assertRaises(KeyError):
             g.get_image("node2")
 
-        # Add a node that references another
-        g.add_node("node1_ref", image="node1")
-        self.assertIn("node1_ref", g.node_images)
-        self.assertEqual(g.node_images["node1_ref"], "ref:node1")
-
         # Remove the node
         g.remove_node("node1")
         self.assertNotIn("node1", g.nodes)
@@ -588,7 +586,6 @@ class TestGraph(unittest.TestCase):
 
         g_orig.add_node("n1", image=img1, metadata="Note for n1")
         g_orig.add_node("n2", image=img2)
-        g_orig.add_node("n3", image="n1")  # Reference node
         g_orig.add_node("n4")
         g_orig.add_edge("n1", "n2", TranslateParametric(x=5))
         g_orig.metadata = {"author": "tester"}
@@ -612,13 +609,53 @@ class TestGraph(unittest.TestCase):
 
         np.testing.assert_array_equal(g_loaded.get_image("n2"), img2)
 
-        # Test loading of a referenced image
-        self.assertEqual(g_loaded.node_images["n3"], "ref:n1")
-        # get_image should calculate the transformed image
-        transformed_img = TranslateParametric(x=0).transform_image(img1)  # Bogus transform, just for check
-        # With our mocks, the path n1->n3 is empty, so there will be an error
-        with self.assertRaises(RuntimeError):
-            g_loaded.get_image("n3")
+    def test_04b_load_reference_nodes(self):
+        """Reference nodes in older files get their images computed at load, saved as ordinary images."""
+        img = np.zeros((2, 10, 10), dtype=np.float32)
+        img[:, 2:5, 2:5] = 1
+        g = Graph("References")
+        g.add_node("full", image=img)
+        for node in ["half", "quarter", "shifted", "unreachable", "loop_a", "loop_b"]:
+            g.add_node(node)
+        half = RescaleParametric(z=1, y=0.5, x=0.5)
+        g.add_edge("full", "half", half)
+        g.add_edge("half", "quarter", half)
+        g.add_edge("full", "shifted", TranslateParametric(x=1))
+        g.add_edge("loop_a", "loop_b", TranslateParametric(x=1))
+        g.save(self.db_path)
+        # Make it an older file: these nodes' images are computed from another node's
+        con = sqlite3.connect(self.db_path)
+        con.execute("ALTER TABLE node_images ADD COLUMN ref_node TEXT")
+        con.executemany(
+            "INSERT INTO node_images (node_name, data, info, ref_node) VALUES (?, NULL, NULL, ?)",
+            [
+                ("half", "full"),
+                ("quarter", "half"),  # Itself computed from a reference node
+                ("shifted", "full"),
+                ("unreachable", "full"),
+                ("loop_a", "loop_b"),
+                ("loop_b", "loop_a"),
+            ],
+        )
+        con.commit()
+        con.close()
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            g = Graph.load(self.db_path)
+        np.testing.assert_allclose(g.get_image("half"), half.transform_image(img))
+        np.testing.assert_allclose(g.get_image("quarter"), half.transform_image(g.get_image("half")))
+        # These keep their node and edges but have no image
+        self.assertIn("shifted (the image doesn't start at 0 in this node's space)", output.getvalue())
+        for node in ["shifted", "unreachable", "loop_a", "loop_b"]:
+            self.assertNotIn(node, g.node_images)
+        self.assertTrue(g.has_unsaved_changes)
+
+        g.save()
+        con = sqlite3.connect(self.db_path)
+        rows = con.execute("SELECT node_name, ref_node FROM node_images").fetchall()
+        con.close()
+        self.assertEqual(sorted(rows), [("full", None), ("half", None), ("quarter", None)])
+        np.testing.assert_allclose(Graph.load(self.db_path).get_image("half"), half.transform_image(img), atol=0.05)
 
     def test_05_selective_image_saving(self):
         """Test that only modified images are saved."""
