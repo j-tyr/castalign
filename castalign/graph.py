@@ -90,9 +90,9 @@ class Graph:
         Returns
         -------
         bool
-            ``True`` if saving would change the graph's file.  Always ``True``
-            for a graph that has never been saved, including one loaded from a
-            legacy ``.npz`` file.
+            ``True`` if the graph has been changed since it was loaded or last
+            saved.  Always ``True`` for a graph that has never been saved,
+            including one loaded from a legacy ``.npz`` file.
         """
         # Images added or replaced but not yet written are in compressed_node_images
         # and don't appear in the _saved_state snapshot, so we need to check for their

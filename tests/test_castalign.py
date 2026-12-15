@@ -682,6 +682,17 @@ class TestGraph(unittest.TestCase):
         self.assertEqual(sorted(g.nodes), sorted(nodes))
         np.testing.assert_array_equal(g.get_image("A"), self._create_sample_image(50))
 
+        # Saving writes a .db beside it, in the current format, and leaves the .npz as it was
+        with open(self.npz_path, "rb") as f:
+            npz_bytes = f.read()
+        g.save()
+        db_path = os.path.join(self.test_dir, "old_graph.db")
+        self.assertEqual(g.filename, db_path)
+        self.assertFalse(g.has_unsaved_changes)
+        with open(self.npz_path, "rb") as f:
+            self.assertEqual(f.read(), npz_bytes)
+        np.testing.assert_array_equal(Graph.load(db_path).get_image("A"), self._create_sample_image(50))
+
     def test_06c_save_never_overwrites(self):
         """Saving refuses to replace an existing file that isn't the graph's own."""
         existing = os.path.join(self.test_dir, "existing.db")
