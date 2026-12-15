@@ -60,9 +60,17 @@ class GraphWindow(QtWidgets.QMainWindow):
         view_menu = self.menuBar().addMenu("&View")
         add_action(view_menu, "&Fit graph to window", self.widget.fit, QtGui.QKeySequence("F"))
         add_action(view_menu, "Find &node...", self.widget.search.setFocus, keys.Find)
+        # Experimental: other display options are in the side panel's Display box (graph_views.display_panel)
+        view_menu.addSeparator()
+        add_action(view_menu, "F&ocus on selected node", self.widget.focus_selected)
+        walk = self.widget.walk
+        self.back_action = add_action(view_menu, "&Back", walk.back, QtGui.QKeySequence("Alt+Left"))
+        self.forward_action = add_action(view_menu, "Forw&ard", walk.forward, QtGui.QKeySequence("Alt+Right"))
+        walk.changed.connect(self._update_walk_actions)
 
         self.resize(1200, 800)
         self.refresh()
+        self._update_walk_actions()
 
     # -- State -------------------------------------------------------------------
 
@@ -75,6 +83,12 @@ class GraphWindow(QtWidgets.QMainWindow):
         self.discard_action.setEnabled(graph.filename is not None and graph.has_unsaved_changes)
         self.legacy_label.setText("Older .npz file: saving writes a new .db file beside it." if _is_npz(graph) else "")
         self.widget.refresh(self.session)
+
+    def _update_walk_actions(self) -> None:
+        """Enable View > Back and Forward only when the walk can go that way."""
+        history = self.widget.walk.history
+        self.back_action.setEnabled(history is not None and history.can_go_back)
+        self.forward_action.setEnabled(history is not None and history.can_go_forward)
 
     # -- Requests from the widget -------------------------------------------------
 
